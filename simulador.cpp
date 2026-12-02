@@ -284,7 +284,7 @@ void imprimirResumenFinal(int segundoActual, const string& razonFin) {
        << " | Activos al terminar: " << archivosActivos.size() << "\n\n";
 
   cout << "-- Fragmentación externa --\n";
-  cout << "Al finalizar: " << fragFinal << "% (" << cantHuecos << " huecos, mayor de "
+  cout << "Al finalizar: " << fragFinal << "% (" << huecosFinal << " huecos, mayor de "
        << huecoMayorFinal << " bloques, " << libresFinal << " libres)\n";
   cout << "Promedio registrado: " << promFrag << "% | Pico máximo: " << maxFrag
        << "% (" << historialFrag.size() << " mediciones)\n\n";

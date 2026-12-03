@@ -1,0 +1,9 @@
+# Ejecutables generados por la compilacion
+simulador
+simulador_tsan
+
+# Archivos temporales y de sistema
+*.o
+*.exe
+*.dSYM/
+.DS_Store

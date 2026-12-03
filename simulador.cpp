@@ -1,8 +1,11 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -14,16 +17,19 @@ using namespace std;
 const int TAM_PUNTERO = 4;
 const int MAX_BLOQUES = 10000000;
 const int MAX_BLOQUES_MAPA = 512;
+
 enum TipoBloque {
   BLOQUE_LIBRE = 0,
   BLOQUE_DATOS = 1,
   BLOQUE_INDICE = 2
 };
+
 enum MecanismoAsignacion {
   MEC_CONTIGUA = 1,
   MEC_ENLAZADA = 2,
   MEC_INDEXADA = 3
 };
+
 struct Archivo {
   int id;
   long tamBytes;
@@ -32,6 +38,7 @@ struct Archivo {
   vector<int> bloquesDatos;
   vector<int> bloquesIndices;
 };
+
 long discoMB = 0;
 long bloqueKB = 0;
 long tamMinKB = 0;
@@ -42,6 +49,8 @@ int totalBloques = 0;
 
 vector<int> archivoEnBloque;
 vector<int> tipoDeBloque;
+vector<int> siguienteBloque;
+vector<vector<int>> tablaIndice;
 int bloquesLibres = 0;
 vector<Archivo> archivosActivos;
 
@@ -56,6 +65,12 @@ long maxPasosAcceso = 0;
 
 vector<double> historialFrag;
 mt19937 generador;
+
+mutex mtxDisco;
+condition_variable cvFin;
+bool simulacionActiva = true;
+int ultimoSegundo = 0;
+string razonFinGlobal;
 
 long redondearArriba(long dividendo, long divisor) {
   return (dividendo + divisor - 1) / divisor;
@@ -134,6 +149,8 @@ void marcarBloqueOcupado(int idxBloque, int idArchivo, int tipo) {
 void marcarBloqueLibre(int idxBloque) {
   archivoEnBloque[idxBloque] = -1;
   tipoDeBloque[idxBloque] = BLOQUE_LIBRE;
+  siguienteBloque[idxBloque] = -1;
+  tablaIndice[idxBloque].clear();
   bloquesLibres++;
 }
 
@@ -189,6 +206,33 @@ int asignarEspacio(Archivo& archivo) {
   for (int b : archivo.bloquesIndices) {
     marcarBloqueOcupado(b, archivo.id, BLOQUE_INDICE);
   }
+
+  if (mecanismo == MEC_ENLAZADA) {
+    for (size_t i = 0; i < archivo.bloquesDatos.size(); i++) {
+      int actual = archivo.bloquesDatos[i];
+      siguienteBloque[actual] =
+          (i + 1 < archivo.bloquesDatos.size()) ? archivo.bloquesDatos[i + 1] : -1;
+    }
+  } else if (mecanismo == MEC_INDEXADA) {
+    long punterosPorBloque = tamBloqueBytes / TAM_PUNTERO;
+    int posDato = 0;
+    int totalDatos = static_cast<int>(archivo.bloquesDatos.size());
+
+    for (int k = 0; k < archivo.cantIndices; k++) {
+      int bIdx = archivo.bloquesIndices[k];
+      tablaIndice[bIdx].clear();
+      bool encadenado = (k + 1 < archivo.cantIndices);
+      long cupoDatos = encadenado ? (punterosPorBloque - 1) : punterosPorBloque;
+
+      for (long c = 0; c < cupoDatos && posDato < totalDatos; c++) {
+        tablaIndice[bIdx].push_back(archivo.bloquesDatos[posDato++]);
+      }
+      if (encadenado) {
+        tablaIndice[bIdx].push_back(archivo.bloquesIndices[k + 1]);
+      }
+    }
+  }
+
   return 0;
 }
 
@@ -209,7 +253,7 @@ double calcularFragmentacionExterna(int& libresContados, int& cantHuecos, int& h
     }
   }
 
-  if (libresContados == 0) return 0.0;
+  if (mecanismo != MEC_CONTIGUA || libresContados == 0) return 0.0;
   return 100.0 * (1.0 - static_cast<double>(huecoMasGrande) / libresContados);
 }
 
@@ -284,8 +328,14 @@ void imprimirResumenFinal(int segundoActual, const string& razonFin) {
        << " | Activos al terminar: " << archivosActivos.size() << "\n\n";
 
   cout << "-- Fragmentación externa --\n";
-  cout << "Al finalizar: " << fragFinal << "% (" << huecosFinal << " huecos, mayor de "
-       << huecoMayorFinal << " bloques, " << libresFinal << " libres)\n";
+  if (mecanismo != MEC_CONTIGUA) {
+    cout << "Al finalizar: 0.00% (en asignación " << etiquetaMecanismo(mecanismo)
+         << " los bloques libres dispersos siguen siendo utilizables; hay "
+         << libresFinal << " libres en " << huecosFinal << " tramos)\n";
+  } else {
+    cout << "Al finalizar: " << fragFinal << "% (" << huecosFinal << " huecos, mayor de "
+         << huecoMayorFinal << " bloques, " << libresFinal << " libres)\n";
+  }
   cout << "Promedio registrado: " << promFrag << "% | Pico máximo: " << maxFrag
        << "% (" << historialFrag.size() << " mediciones)\n\n";
 
@@ -389,35 +439,42 @@ void eventoAccederArchivo(int segundoActual) {
 
   if (mecanismo == MEC_CONTIGUA) {
     bloqueLogico = offsetByte / tamBloqueBytes;
-    bloqueFisico = archivo.bloquesDatos[bloqueLogico];
+    bloqueFisico = archivo.bloquesDatos.front() + static_cast<int>(bloqueLogico);
     pasos = 1;
     explicacion << "salto directo: inicio (" << archivo.bloquesDatos.front()
                 << ") + desplazamiento " << bloqueLogico;
   } else if (mecanismo == MEC_ENLAZADA) {
     long utilesPorBloque = tamBloqueBytes - TAM_PUNTERO;
     bloqueLogico = offsetByte / utilesPorBloque;
-    bloqueFisico = archivo.bloquesDatos[bloqueLogico];
-    pasos = bloqueLogico + 1;
+    int actual = archivo.bloquesDatos.front();
+    pasos = 1;
+    for (long salto = 0; salto < bloqueLogico; salto++) {
+      actual = siguienteBloque[actual];
+      pasos++;
+    }
+    bloqueFisico = actual;
     explicacion << "recorre cadena desde bloque " << archivo.bloquesDatos.front()
                 << " (" << bloqueLogico << " punteros seguidos)";
   } else {
     bloqueLogico = offsetByte / tamBloqueBytes;
-    bloqueFisico = archivo.bloquesDatos[bloqueLogico];
-
     long punterosPorBloque = tamBloqueBytes / TAM_PUNTERO;
-    long cantBloquesIndice = static_cast<long>(archivo.bloquesIndices.size());
-    long cubiertosPorIntermedios = (cantBloquesIndice - 1) * (punterosPorBloque - 1);
+    long cupoIntermedio = punterosPorBloque - 1;
+    long totalIndicesArchivo = static_cast<long>(archivo.bloquesIndices.size());
 
-    long idxBloqueIndice;
-    if (bloqueLogico < cubiertosPorIntermedios) {
-      idxBloqueIndice = bloqueLogico / (punterosPorBloque - 1);
-    } else {
-      idxBloqueIndice = cantBloquesIndice - 1;
+    int idxActual = archivo.bloquesIndices.front();
+    long restante = bloqueLogico;
+    long indicesVisitados = 1;
+
+    while (indicesVisitados < totalIndicesArchivo && restante >= cupoIntermedio) {
+      restante -= cupoIntermedio;
+      idxActual = tablaIndice[idxActual].back();
+      indicesVisitados++;
     }
 
-    pasos = (idxBloqueIndice + 1) + 1;
-    explicacion << "revisa " << (idxBloqueIndice + 1)
-                << " bloque(s) de índice (hasta el " << archivo.bloquesIndices[idxBloqueIndice]
+    bloqueFisico = tablaIndice[idxActual][restante];
+    pasos = indicesVisitados + 1;
+    explicacion << "revisa " << indicesVisitados
+                << " bloque(s) de índice (hasta el " << idxActual
                 << ") y luego lee el bloque de datos";
   }
 
@@ -432,6 +489,54 @@ void eventoAccederArchivo(int segundoActual) {
        << " | bloque lógico " << bloqueLogico << " -> físico " << bloqueFisico
        << " | accesos: " << pasos << "\n";
   cout << "           " << explicacion.str() << "\n";
+}
+
+void hiloCreacionPeriodica(chrono::steady_clock::time_point inicio, chrono::microseconds pasoSeg) {
+  unique_lock<mutex> lock(mtxDisco);
+  for (int seg = 2; simulacionActiva; seg += 2) {
+    if (cvFin.wait_until(lock, inicio + seg * pasoSeg, [] { return !simulacionActiva; })) {
+      break;
+    }
+    ultimoSegundo = max(ultimoSegundo, seg);
+    if (!eventoCrearArchivo(seg, razonFinGlobal)) {
+      simulacionActiva = false;
+      cvFin.notify_all();
+      break;
+    }
+  }
+}
+
+void hiloEliminacionPeriodica(chrono::steady_clock::time_point inicio, chrono::microseconds pasoSeg) {
+  unique_lock<mutex> lock(mtxDisco);
+  for (int seg = 30; simulacionActiva; seg += 5) {
+    if (cvFin.wait_until(lock, inicio + seg * pasoSeg, [] { return !simulacionActiva; })) {
+      break;
+    }
+    ultimoSegundo = max(ultimoSegundo, seg);
+    eventoEliminarArchivo(seg);
+  }
+}
+
+void hiloAccesoPeriodico(chrono::steady_clock::time_point inicio, chrono::microseconds pasoSeg) {
+  unique_lock<mutex> lock(mtxDisco);
+  for (int seg = 30; simulacionActiva; seg += 5) {
+    if (cvFin.wait_until(lock, inicio + seg * pasoSeg, [] { return !simulacionActiva; })) {
+      break;
+    }
+    ultimoSegundo = max(ultimoSegundo, seg);
+    eventoAccederArchivo(seg);
+
+    int libresMedidos, huecosMedidos, mayorMedido;
+    double frag = calcularFragmentacionExterna(libresMedidos, huecosMedidos, mayorMedido);
+    historialFrag.push_back(frag);
+
+    cout << formatoReloj(seg) << " FRAGMENTACIÓN externa: " << fixed << setprecision(2)
+         << frag << "% (libres=" << libresMedidos
+         << ", huecos=" << huecosMedidos
+         << ", hueco mayor=" << mayorMedido << ")\n";
+
+    imprimirMapaDisco();
+  }
 }
 
 string leerLineaLimpia(const string& prompt) {
@@ -450,8 +555,9 @@ string leerLineaLimpia(const string& prompt) {
 bool parsearEntero(const string& texto, long& salida) {
   if (texto.empty()) return false;
   char* finalPtr = nullptr;
+  errno = 0;
   salida = strtol(texto.c_str(), &finalPtr, 10);
-  return *finalPtr == '\0';
+  return errno == 0 && *finalPtr == '\0';
 }
 
 long leerEnteroEnRango(const string& prompt, long minimo, long maximo) {
@@ -541,6 +647,8 @@ int main(int argc, char** argv) {
 
   archivoEnBloque.assign(totalBloques, -1);
   tipoDeBloque.assign(totalBloques, BLOQUE_LIBRE);
+  siguienteBloque.assign(totalBloques, -1);
+  tablaIndice.assign(totalBloques, {});
   bloquesLibres = totalBloques;
 
   cout << unitbuf;
@@ -560,37 +668,17 @@ int main(int argc, char** argv) {
   cout << "Reglas: se crea un archivo cada 2 s; desde t=30 s, cada 5 s se elimina y accede a uno.\n\n";
   imprimirMapaDisco();
 
-  auto intervaloTick = chrono::milliseconds(1000 / velocidad);
-  auto proximoTick = chrono::steady_clock::now();
-  string razonFin;
-  int segundo = 0;
+  auto intervaloSeg = chrono::microseconds(1000000 / velocidad);
+  auto inicioSim = chrono::steady_clock::now();
 
-  while (true) {
-    segundo++;
-    proximoTick += intervaloTick;
-    this_thread::sleep_until(proximoTick);
+  thread tCreador(hiloCreacionPeriodica, inicioSim, intervaloSeg);
+  thread tEliminador(hiloEliminacionPeriodica, inicioSim, intervaloSeg);
+  thread tLector(hiloAccesoPeriodico, inicioSim, intervaloSeg);
 
-    if (segundo % 2 == 0) {
-      if (!eventoCrearArchivo(segundo, razonFin)) break;
-    }
+  tCreador.join();
+  tEliminador.join();
+  tLector.join();
 
-    if (segundo >= 30 && segundo % 5 == 0) {
-      eventoEliminarArchivo(segundo);
-      eventoAccederArchivo(segundo);
-
-      int libresMedidos, huecosMedidos, mayorMedido;
-      double frag = calcularFragmentacionExterna(libresMedidos, huecosMedidos, mayorMedido);
-      historialFrag.push_back(frag);
-
-      cout << formatoReloj(segundo) << " FRAGMENTACIÓN externa: " << fixed << setprecision(2)
-           << frag << "% (libres=" << libresMedidos
-           << ", huecos=" << huecosMedidos
-           << ", hueco mayor=" << mayorMedido << ")\n";
-
-      imprimirMapaDisco();
-    }
-  }
-
-  imprimirResumenFinal(segundo, razonFin);
+  imprimirResumenFinal(ultimoSegundo, razonFinGlobal);
   return 0;
 }

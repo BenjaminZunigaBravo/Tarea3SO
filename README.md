@@ -59,4 +59,4 @@ Cuando `eventoCrearArchivo` no logra ubicar un archivo nuevo (sea por falta de b
 
 ## Video de demostración
 
-Enlace al video: *(agregar enlace de Drive o YouTube aquí)*
+Enlace al video: https://drive.google.com/file/d/1eoSXFomALUT4fsWXXh1A0fRnrJ6pCzqG/view?usp=sharing
